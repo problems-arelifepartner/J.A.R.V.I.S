@@ -1,51 +1,94 @@
+"""Runtime configuration for J.A.R.V.I.S.
+
+Everything is resolved relative to the project folder, never the current
+working directory, so ``python run.py`` behaves the same from anywhere.
+"""
+
+from __future__ import annotations
+
+import logging
 import os
+import re
+import shutil
 import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List, Optional
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+KEY_FILE = PROJECT_ROOT / "api_key.txt"
+ERROR_LOG = PROJECT_ROOT / "jarvis_error.log"
+
+# A real key is one unbroken token. This rejects placeholder text such as
+# "(Give API of aistudio.google.com)" that the original api_key.txt shipped with.
+_KEY_SHAPE = re.compile(r"^[A-Za-z0-9_\-]{20,}$")
+
+DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"]
+
+
+def looks_like_key(value: Optional[str]) -> bool:
+    return bool(value) and bool(_KEY_SHAPE.match(value.strip()))
+
+
+def classify_key(value: str) -> str:
+    """Return which provider a bare key belongs to."""
+    v = value.strip()
+    if v.startswith("AIza"):
+        return "gemini"
+    if v.startswith("sk-"):
+        return "openai"
+    # The project README tells people to use a Google AI Studio key.
+    return "gemini"
+
+
+def _read_key_file(path: Path) -> Optional[str]:
+    try:
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if looks_like_key(line):
+                    return line
+    except OSError:
+        pass
+    return None
+
+
+def _env(*names: str) -> Optional[str]:
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value and looks_like_key(value):
+            return value
+    return None
+
+
+def redact(text: str, *secrets: Optional[str]) -> str:
+    """Remove any API key that might have ended up inside an error message."""
+    out = str(text)
+    for secret in secrets:
+        if secret:
+            out = out.replace(secret, "[key]")
+    out = re.sub(r"AIza[0-9A-Za-z_\-]{20,}", "[key]", out)
+    out = re.sub(r"sk-[0-9A-Za-z_\-]{20,}", "[key]", out)
+    return out
+
+
+@dataclass
 class Config:
-    def __init__(self):
-        # Detect environment
-        self.is_termux = "TERMUX_VERSION" in os.environ
-        self.is_linux = sys.platform.startswith("linux") and not self.is_termux
+    # --- credentials -------------------------------------------------
+    gemini_key: Optional[str] = None
+    openai_key: Optional[str] = None
 
-        # API keys: prefer environment variables, then api_key.txt
-        self.api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("GEMINI_API_KEY") or self._load_api_key_file()
+    # --- models ------------------------------------------------------
+    gemini_base: str = DEFAULT_GEMINI_BASE
+    gemini_models: List[str] = field(default_factory=lambda: list(DEFAULT_GEMINI_MODELS))
+    openai_base: str = "https://api.openai.com/v1"
+    openai_model: str = "gpt-4o-mini"
 
-        # Validate system dependencies (log warnings, but don't exit — higher-level code will decide)
-        self.missing_commands = []
-        self.validate_dependencies()
+    # --- persona -----------------------------------------------------
+    assistant_name: str = "J.A.R.V.I.S."
+    user_title: str = "sir"
+    location: Optional[str] = None  # default city for "what's the weather"
 
-    def _load_api_key_file(self):
-        """Reads the user's API key from the local file if present, otherwise return None."""
-        try:
-            if os.path.exists("api_key.txt"):
-                with open("api_key.txt", "r") as f:
-                    key = f.read().strip()
-                    return key or None
-        except Exception:
-            pass
-        return None
-
-    def validate_dependencies(self):
-        # Termux: expect termux-tts-speak; Desktop: mpv for playback (used by audio_engine)
-        try:
-            import shutil
-            required_commands = ["termux-tts-speak"] if self.is_termux else ["mpv"]
-            for cmd in required_commands:
-                if not shutil.which(cmd):
-                    self.missing_commands.append(cmd)
-        except Exception:
-            # If shutil isn't available for some reason, don't crash here
-            pass
-
-    def has_api_key(self):
-        return bool(self.api_key)
-
-    def show_warnings(self):
-        if self.missing_commands:
-            print("[WARNING] Missing system commands:", ", ".join(self.missing_commands))
-            if self.is_termux:
-                print("[WARNING] Install termux-api package in Termux (pkg install termux-api).")
-            else:
-                print("[WARNING] Install mpv (sudo apt install mpv) for desktop audio playback.")
-        if not self.api_key:
-            print("[WARNING] No API key detected. Please set OPENAI_API_KEY or GEMINI_API_KEY env var or write a key into api_key.txt.")
+    # --- web server --------------------------------------------------
+    host: str = "127.0.0.1"
